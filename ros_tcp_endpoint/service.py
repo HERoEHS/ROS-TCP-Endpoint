@@ -39,6 +39,7 @@ class RosService(RosSender):
         RosSender.__init__(self, node_name)
 
         self.service_topic = service
+        self.service_class = service_class   # 허용 목록이 걷은 등록을 되살릴 때 쓴다 (server.py _prune)
         self.cli = self.create_client(service_class, service)
         self.req = service_class.Request()
 

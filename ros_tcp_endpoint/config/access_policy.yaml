@@ -1,0 +1,96 @@
+# TCP 허용 목록 — TCP 로 붙은 쪽(VR 앱, 조이스틱 앱)이 쓸 수 있는 이름.
+#
+# 엔드포인트는 TCP 요청을 자기 ROS 권한으로 대신 해 준다. 이 목록이 없으면 TCP 10000 에
+# 붙은 누구나 아무 토픽에 보내고, 아무 서비스(파라미터 변경 포함)를 부를 수 있다.
+#
+# mode — 따옴표를 붙여 쓴다.
+#   "off"     확인하지 않는다 (예전 동작).
+#   "log"     전부 통과시키고, 목록에 없는 요청만 경고로 남긴다. 목록을 실기에서 맞춰 볼 때 쓴다.
+#             ASH 「보안」 탭의 「목록 밖 요청」이 비어 있으면 (로그에 "is not in the access policy" 줄이 없으면) 목록이 맞는 것이다.
+#   "enforce" 목록에 없는 요청을 거절하고, 토픽 목록 응답에도 목록에 있는 토픽만 넣는다.
+#
+# "log" → "enforce" 로 올리면: TCP 문이 아래 이름으로 좁아진다.
+#   그 대신 목록에 없는 이름을 쓰는 앱 기능이 멈춘다 (예: 조이스틱 앱 모션 버튼에 사용자가
+#   직접 넣은 토픽 이름). 올리기 전에 VR · 조이스틱을 실제로 붙여 "log" 에서 경고가 없는지 본다.
+# "enforce" → "log" 로 내리면: 앱은 예전처럼 다 되고, TCP 문도 예전처럼 다 열린다.
+#
+# 이름은 글자 그대로 맞춘다 (와일드카드 없음). 앱이 새 토픽을 쓰게 되면 여기에 더한다.
+#
+# 이 파일은 ASH 「보안」 탭(개발용)에서 고친다 — 모드 바꾸기, 이름 넣고 빼기. 손으로 고쳐도 된다.
+# 저장하면 실행 중인 엔드포인트가 2 초쯤 안에 다시 읽는다. 다시 띄우지 않아도 되고, 앱 연결도 끊기지 않는다.
+# 틀린 파일이면 적용하지 않고 쓰던 값을 그대로 쓴다 (엔드포인트 로그와 /ros_tcp_endpoint/access_policy 에 까닭이 나온다).
+# 도는 동안에는 빈 파일 · mode 줄이 없는 파일도 틀린 파일이다 — mode 줄을 지우지 않는다.
+# 다른 파일을 쓰려면 노드 파라미터 access_policy_config 에 경로를 준다. 자세한 것은 docs/access_policy.md.
+mode: "log"
+
+# 앱 → 로봇 (앱이 발행)
+publish:
+  # VR 앱, 지금 빌드 씬 (Controller_0_0_5)
+  - /aeirobot/teleop/onoff
+  - /aeirobot/teleop/endpoint_pose
+  - /aeirobot/teleop/left_hand
+  - /aeirobot/teleop/right_hand
+  - /aeirobot/teleop/controller_buttons
+  - /aeirobot/teleop/waist_jog
+  - /aeirobot/teleop/waist_pitch_jog
+  - /aeirobot/vr/cmd_vel
+  - /aeirobot/alice/vr/data_record
+  # VR 앱, 다른 릴리스 씬 (Full · Lite · POC · 모니터링)
+  - /aeirobot/teleop/human_pose
+  - /aeirobot/teleop/hmd_view/left
+  - /aeirobot/teleop/hmd_view/right
+  - /hmd_view
+  - /aeirobot/alice/vr/joint_angles
+  - /aeirobot/alice/vr/motion/onoff
+  - /aeirobot/alice/vr/left_hand
+  - /aeirobot/alice/vr/right_hand
+  # 조이스틱 앱 (aeirobot_robot_manager), 프로필 alice_m1 · alice4 · alice5 · aimy3
+  - /aeirobot/alice_mobile/cmd_vel
+  - /aeirobot/alice_mobile/command
+  - /aeirobot/alice/cmd_vel
+  - /aeirobot/alice/command
+  - /aeirobot/aimy/cmd_vel
+  - /aeirobot/aimy/command
+  - /aeirobot/aimy/torque_on_off
+  - /aeirobot/alice/vr/set_min_robot_height
+  - /aeirobot/alice/vr/set_max_robot_height
+  - /fsm_controller/mode_request
+  - /alice_rl/mode_command
+  - /aeirobot_hand/get_angle_act
+  # 조이스틱 앱 모션 버튼 — 앱에 들어 있는 기본값 둘. 사용자가 버튼에 다른 이름을 넣었으면 여기에 더한다.
+  - /robot/motion/command
+  - /aeirobot/alice_mobile/motion_command_topic
+
+# 로봇 → 앱 (앱이 구독)
+subscribe:
+  # VR 앱, 지금 빌드 씬
+  - /aeirobot/teleop/status
+  - /aeirobot/alice/vr/recording
+  - /aeirobot/alice/vr/left_image
+  - /aeirobot/alice/vr/right_image
+  # VR 앱, 다른 릴리스 씬
+  - /aeirobot/teleop/unity_to_robot
+  - /aeirobot/alice/vr/motion/status   # 조이스틱 앱도 구독
+  - /joint_states                      # 조이스틱 앱도 구독
+  # 조이스틱 앱
+  - /joint_states_wheel
+  - /diagnostics
+  - /robot/status
+  - /test_log_1
+  - /test_log_2
+  - /aeirobot/alice_mobile/battery/voltage
+  - /aeirobot/alice_mobile/battery/charging_state
+  - /aeirobot/alice/battery/voltage
+  - /aeirobot/alice/battery/charging_state
+  - /aeirobot/alice5/power_system/battery/voltage
+  - /aeirobot/alice5/power_system/battery/charging_state
+  - /aeirobot/aimy/battery_voltage
+  - /aeirobot/aimy/charge_state
+  - /aeirobot/aimy/diagnostics
+  - /aeirobot/alice/vr/get_min_robot_height
+  - /aeirobot/alice/vr/get_max_robot_height
+  - /aeirobot_hand/get_angle_act_result
+
+# 앱이 부르는 ROS 서비스 / 앱이 제공하는 서비스. 두 앱 모두 쓰지 않는다.
+ros_service: []
+unity_service: []

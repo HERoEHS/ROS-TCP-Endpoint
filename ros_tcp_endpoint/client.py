@@ -169,7 +169,9 @@ class ClientThread(threading.Thread):
         return cmd_info + json_info
 
     def send_ros_service_request(self, srv_id, destination, data):
-        if destination not in self.tcp_server.ros_services_table.keys():
+        # .get 한 번 — 허용 목록이 바뀌어 등록이 걷히는 순간과 겹쳐도 KeyError 로 연결이 끊기지 않는다
+        ros_communicator = self.tcp_server.ros_services_table.get(destination)
+        if ros_communicator is None:
             error_msg = "Service destination '{}' is not registered! Known services are: {} ".format(
                 destination, self.tcp_server.ros_services_table.keys()
             )
@@ -178,7 +180,6 @@ class ClientThread(threading.Thread):
             # TODO: send a response to Unity anyway?
             return
         else:
-            ros_communicator = self.tcp_server.ros_services_table[destination]
             service_thread = threading.Thread(
                 target=self.service_call_thread, args=(srv_id, destination, data, ros_communicator)
             )
@@ -209,13 +210,25 @@ class ClientThread(threading.Thread):
             pass
         elif destination.startswith('__'):
             self.tcp_server.handle_syscommand(destination, data, self)
-        elif destination in self.tcp_server.publishers_table:
-            self.tcp_server.publishers_table[destination].send(data)
         else:
-            error_msg = "Not registered to publish topic '{}'! Valid publish topics are: {} ".format(
-                destination, self.tcp_server.publishers_table.keys())
-            self.tcp_server.send_unity_error(error_msg)
-            self.tcp_server.logerr(error_msg)
+            # .get 한 번: 허용 목록이 바뀌어 등록이 걷히는 순간과 겹쳐도 KeyError 로 연결이 끊기지 않는다
+            publisher = self.tcp_server.publishers_table.get(destination)
+            if publisher is not None:
+                try:
+                    publisher.send(data)
+                except Exception as error:
+                    if destination in self.tcp_server.publishers_table:
+                        raise
+                    # 허용 목록이 바뀌어 방금 걷힌 등록이다 — 이 프레임만 버리고 연결은 둔다
+                    self.tcp_server.logwarn("Dropped a frame for '{}': publisher was just removed ({})".format(
+                        destination[:120], error))
+            elif self.tcp_server.access_policy.refuses('publish', destination):
+                pass   # 허용 목록이 막은 이름 — 등록 때 한 번 알렸다. 프레임마다 오류를 뿌리지 않는다
+            else:
+                error_msg = "Not registered to publish topic '{}'! Valid publish topics are: {} ".format(
+                    destination, self.tcp_server.publishers_table.keys())
+                self.tcp_server.send_unity_error(error_msg)
+                self.tcp_server.logerr(error_msg)
 
     def run(self):
         """
