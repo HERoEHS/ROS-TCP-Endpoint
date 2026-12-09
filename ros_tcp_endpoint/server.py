@@ -18,6 +18,7 @@ import json
 import sys
 import threading
 import importlib
+import os
 
 from rclpy.node import Node
 from rclpy.parameter import Parameter
@@ -27,6 +28,7 @@ from rclpy.qos import QoSProfile, QoSDurabilityPolicy, QoSReliabilityPolicy
 from std_msgs.msg import Bool, String
 from std_srvs.srv import SetBool
 
+from .access_policy import AccessPolicy, default_path
 from .tcp_sender import UnityTcpSender
 from .client import ClientThread
 from .subscriber import RosSubscriber
@@ -54,6 +56,7 @@ class TcpServer(Node):
         self.declare_parameter("ROS_IP", "0.0.0.0")
         self.declare_parameter("ROS_TCP_PORT", 10000)
         self.declare_parameter("topic_policy_config", "")
+        self.declare_parameter("access_policy_config", "")
 
         # ── 링크 강건화 파라미터 ──────────────────────────────────────────────
         # 무선(로봇 ↔ 조종 단말) 링크에서 연결이 조용히 죽거나 지연이 누적되는 것을 막는다.
@@ -100,6 +103,15 @@ class TcpServer(Node):
 
         self.unity_tcp_sender = UnityTcpSender(self, config_path=config_path)
 
+        # TCP 허용 목록 (config/access_policy.yaml, docs/access_policy.md). 값은 __init__ 끝에서 읽고,
+        # 도는 동안 파일이 바뀌면 다시 읽는다 (reload_access_policy).
+        self.access_policy_path = (
+            self.get_parameter("access_policy_config").get_parameter_value().string_value or default_path())
+        self.access_policy = AccessPolicy()   # off — 파일을 읽기 전, 그리고 처음부터 읽지 못했을 때
+        self.access_policy_error = None       # 마지막으로 읽지 못한 까닭 (정책 상태 토픽에 싣는다)
+        self._access_policy_stamp = ()        # 적용한 파일의 (수정 시각, 크기). 파일이 없으면 None
+        self._access_policy_seen = ()         # 직전에 본 값 — 두 번 같아야 읽는다
+
         self.node_name = node_name
         self.publishers_table = {}
         self.subscribers_table = {}
@@ -144,6 +156,9 @@ class TcpServer(Node):
         self._enabled_service = self.create_service(
             SetBool, "/ros_tcp_endpoint/set_enabled", self._set_enabled_callback
         )
+        # 허용 목록의 상태 (ASH 「보안」 탭이 읽는다). status 와 따로 낸다 — _publish_access_policy 참고.
+        self._access_policy_pub = self.create_publisher(String, "/ros_tcp_endpoint/access_policy", status_qos)
+        self.reload_access_policy(force=True)
 
 
     def start(self, publishers=None, subscribers=None):
@@ -161,10 +176,12 @@ class TcpServer(Node):
                 self.unity_tcp_sender.set_topic_type(topic, subscriber.msg)
                 self.unity_tcp_sender.subscribe(None, topic)
         self._publish_enabled(False)
+        self._publish_access_policy()
         self._server_thread = threading.Thread(target=self.listen_loop)
         # Exit the server thread when the main thread terminates
         self._server_thread.daemon = True
         self._server_thread.start()
+        threading.Thread(target=self._watch_access_policy, daemon=True).start()
         # 초기 bind 실패는 start()에서 종료한다. 실행 중 GUI OFF/ON 재시도는 유지한다.
         self.set_tcp_enabled(True)
 
@@ -202,6 +219,80 @@ class TcpServer(Node):
         connected = Bool()
         connected.data = bool(clients)
         self._connected_pub.publish(connected)
+
+    # ─── TCP 허용 목록: 상태 알리기 · 다시 읽기 ────────────────────────────────
+    def _publish_access_policy(self):
+        """ASH 「보안」 탭이 읽는 정책 상태: 적용 중인 모드, 파일을 읽지 못한 까닭, 목록 밖 요청(최근 몇 개와 전체 수).
+
+        /ros_tcp_endpoint/status 에 싣지 않고 따로 낸다. 그 글은 접속 수만큼 길어지는데 ASH 에코 API 는
+        글자열을 1024자에서 자르고, 잘리면 JSON 이 깨져 정책 상태를 통째로 못 읽는다.
+        여기 본문은 늘 1024자 미만이다 (docs/access_policy.md 6절)."""
+        if not rclpy.ok():
+            return
+        with self.syscommands._subscriptions_lock:   # 두 스레드가 겹쳐 내어 옛 내용이 마지막에 남지 않게
+            policy = self.access_policy
+            unlisted, unlisted_count = policy.unlisted()
+            body = {
+                "mode": policy.mode,
+                "sha": policy.sha[:16],   # 읽은 파일의 sha256 앞 16자 — ASH 가 저장한 파일과 같은지 본다
+                "error": self.access_policy_error and self.access_policy_error[:120],
+                "unlisted": unlisted,   # [[종류, 이름, 요청한 쪽 IP], ...]
+                "unlisted_count": unlisted_count,
+            }
+            msg = String()
+            msg.data = json.dumps({"access_policy": body}, ensure_ascii=False)
+            # 따옴표 · 제어 글자처럼 JSON 에서 길게 적히는 이름이 섞이면 오래된 것부터 뺀다.
+            # 목록이 비면 error 120자가 전부 \uXXXX 로 적혀도 810자쯤이라 여기서 끝난다.
+            while len(msg.data) >= 1024 and body["unlisted"]:
+                del body["unlisted"][0]
+                msg.data = json.dumps({"access_policy": body}, ensure_ascii=False)
+            self._access_policy_pub.publish(msg)
+
+    def reload_access_policy(self, force=False):
+        """허용 목록 파일이 바뀌었으면 다시 읽는다. True = 새 값을 적용했다. force = 시작할 때의 첫 읽기.
+
+        ASH 「보안」 탭이 이 파일을 고친다. 1 초마다 수정 시각과 크기만 보고, 같은 값을 두 번 본 뒤에
+        읽는다 — 쓰는 중인 파일을 반쯤 읽지 않으려는 것이다 (그래서 반영까지 2 초쯤 걸린다).
+        읽지 못하거나 틀린 파일이면 쓰던 값을 그대로 둔다. 도는 동안에는 빈 파일 · mode 없는 파일도 틀린
+        파일이다 (쓰다 멈춘 파일 때문에 걸려 있던 관문이 조용히 꺼지지 않게). 시작할 때부터 읽지 못하면
+        off(예전 동작)다 — 설정 파일 하나 때문에 조종 앱 연결이 통째로 죽는 것보다 낫다고 정했다
+        (사용자 규칙 2026-12-09).
+        """
+        try:
+            stat = os.stat(self.access_policy_path)
+            stamp = (stat.st_mtime_ns, stat.st_size)
+        except OSError:
+            stamp = None
+        settled = force or stamp == self._access_policy_seen
+        self._access_policy_seen = stamp
+        if not settled or (stamp == self._access_policy_stamp and not force):
+            return False
+        try:
+            policy = AccessPolicy.load(self.access_policy_path, require_mode=not force)
+        except (OSError, ValueError) as error:
+            self.access_policy_error = str(error)
+            self.logerr("TCP access policy file {} not applied, keeping mode '{}': {}".format(
+                self.access_policy_path, self.access_policy.mode, error))
+        else:
+            # 등록 요청(SysCommands.publish 등)과 같은 잠금 안에서 통째로 바꾼다. 잠금이 없으면 옛 목록으로
+            # 통과한 요청이 _prune 뒤에 표에 들어가 enforce 인데 목록 밖 등록이 남는다.
+            with self.syscommands._subscriptions_lock:
+                policy.inherit(self.access_policy)
+                self.access_policy, self.access_policy_error = policy, None
+                self.loginfo("TCP access policy mode: {} ({})".format(policy.mode, self.access_policy_path))
+                self.syscommands._policy_changed()
+        # 적용을 마쳤거나 읽지 못한 까닭을 적은 뒤에만 적는다 — 적용 중 예외가 나면 다음 틱에 다시 해 본다
+        self._access_policy_stamp = stamp
+        if self._started:
+            self._publish_access_policy()
+        return self.access_policy_error is None
+
+    def _watch_access_policy(self):
+        while not self.shutdown_event.wait(1.0):
+            try:
+                self.reload_access_policy()
+            except Exception as error:  # 감시 스레드가 죽으면 그 뒤로는 파일을 고쳐도 반영되지 않는다
+                self.logerr("TCP access policy reload failed: {}".format(error))
 
     def _open_server_socket(self):
         """ON 전환 시점에만 외부 TCP 포트를 bind/listen 한다."""
@@ -414,6 +505,7 @@ class TcpServer(Node):
             params = json.loads(message_json)
             # 서비스 요청/응답 명령은 클라이언트 참조 필요
             self.syscommands.current_client = client
+            self.syscommands.current_frame = (topic, data)
             function(**params)
         except (json.JSONDecodeError, UnicodeDecodeError) as e:
             self.send_unity_error("Invalid syscommand data for '{}': {}".format(topic, e))
@@ -548,6 +640,18 @@ class SysCommands:
         self.tcp_server = tcp_server
         self._context = threading.local()
         self._subscriptions_lock = threading.RLock()
+        # 허용 목록이 거절했거나 걷어 낸 등록 요청 — 목록이 바뀌면 다시 해 본다.
+        # (conn, 종류, 이름) → (client, 명령, 내용). 같은 연결 · 같은 이름의 새 요청이 옛 것을 덮는다.
+        self._refused = {}
+        self._refused_lock = threading.Lock()
+
+    @property
+    def current_frame(self):
+        return getattr(self._context, 'frame', None)
+
+    @current_frame.setter
+    def current_frame(self, frame):
+        self._context.frame = frame
 
     @property
     def current_client(self):
@@ -562,12 +666,136 @@ class SysCommands:
             topics = self.tcp_server.unity_tcp_sender.unregister_client(conn)
             for topic in topics:
                 self._remove_unused_subscriber(topic)
+        with self._refused_lock:
+            self._refused = {key: entry for key, entry in self._refused.items() if key[0] is not conn}
+
+    def _allowed(self, kind, name):
+        """허용 목록 확인. 목록 밖 요청은 이름마다 한 번만 알린다 (같은 요청을 되풀이해 로그와 단말을 채우지 못하게)."""
+        policy = self.tcp_server.access_policy
+        client = self.current_client
+        source = getattr(client, 'incoming_ip', '?')
+        allowed, first = policy.allows(kind, name, source)
+        if first:
+            text = "TCP {} '{}' from {} is not in the access policy{}".format(
+                kind, str(name)[:120], source, "" if allowed else "; refused")
+            self.tcp_server.logwarn(text)
+            if not allowed:  # 거절은 요청한 쪽에만 알린다 (다른 단말의 로그를 채우지 않게)
+                self.tcp_server.unity_tcp_sender.send_unity_error(
+                    text, conn=getattr(client, 'conn', None))
+            if policy.report_full:
+                self.tcp_server.logwarn(
+                    "TCP access policy: report limit reached; further unlisted requests are not logged")
+            self.tcp_server._publish_access_policy()   # 정책 상태 토픽의 「목록 밖 요청」
+        if allowed:
+            self._forget_refused(client, kind, name)   # 새 요청이 통과했다 — 옛 거절 기록은 버린다
+        elif self.current_frame is not None:
+            self._keep_refused(client, kind, name, *self.current_frame)
+        return allowed
+
+    def _node(self, kind, name, make):
+        """등록 노드를 만든다. 못 만들면 요청한 쪽에 거절을 알리고 None 을 돌려준다.
+
+        ROS 규칙에 틀린 이름(한글 · 공백 · 숫자로 시작 · 너무 긴 이름 등)은 노드나 토픽을 만들 때 예외가 난다.
+        전에는 그 예외가 수신 스레드(client.run)까지 올라가 그 연결을 끊었다 — 앱이 틀린 이름 하나를 보내면
+        연결 신호(/ros_tcp_endpoint/connected)가 꺼지고 보행 안전 시퀀스가 시작된다.
+        이름을 미리 검사하지 않고 만들어 보는 까닭: rclpy 의 이름 검사만으로는 실제 실패를 다 맞추지 못한다
+        (긴 이름 · rosout 등, docs/access_policy.md 3절)."""
+        try:
+            return make()
+        except Exception as error:
+            client = self.current_client
+            text = "TCP {} '{}' from {} refused: {}".format(
+                kind, str(name)[:120], getattr(client, 'incoming_ip', '?'), str(error)[:200].split('\n')[0])
+            self.tcp_server.logwarn(text)
+            self.tcp_server.unity_tcp_sender.send_unity_error(text, conn=getattr(client, 'conn', None))
+            return None
+
+    @staticmethod
+    def _refused_key(client, kind, name):
+        return (getattr(client, 'conn', None), kind, str(name)[:256])
+
+    def _keep_refused(self, client, kind, name, command, data):
+        key = self._refused_key(client, kind, name)
+        with self._refused_lock:
+            # ponytail: 상한 256 — 넘친 요청은 앱이 다시 붙을 때 등록된다
+            if key in self._refused or len(self._refused) < 256:
+                self._refused[key] = (client, command, data)
+
+    def _forget_refused(self, client, kind, name):
+        with self._refused_lock:
+            self._refused.pop(self._refused_key(client, kind, name), None)
+
+    # 밑줄로 시작한다 — 공개 이름이면 TCP 로 붙은 쪽이 __policy_changed 로 부를 수 있다.
+    def _policy_changed(self):
+        """허용 목록을 다시 읽은 뒤, 등록 잠금(_subscriptions_lock)을 잡은 채로 부른다
+        (reload_access_policy). 연결은 끊지 않는다 — /ros_tcp_endpoint/connected 가 False 로
+        떨어지면 보행 안전 시퀀스가 시작된다 (AAM RlModule).
+
+        enforce 면 목록에서 빠진 이름의 등록을 걷는다. 그리고 전에 거절했거나 걷은 등록 가운데 이제
+        허용되는 것을 다시 등록한다. 앱은 접속할 때만 등록을 요청하므로, 이것이 없으면 목록에 이름을
+        더하거나 모드를 내려도 앱이 다시 붙기 전에는 통하지 않는다."""
+        server, policy = self.tcp_server, self.tcp_server.access_policy
+        with self._refused_lock:
+            before = dict(self._refused)
+        if policy.mode == 'enforce':
+            self._prune(policy)   # 여기서 실패하면 적어 둔 요청은 그대로 남아 다음 틱에 다시 한다
+        with self._refused_lock:
+            for key, entry in before.items():
+                if self._refused.get(key) is entry:   # 걷으면서 새로 적힌 것은 둔다
+                    del self._refused[key]
+        for client, command, data in before.values():
+            if client is not None:
+                # 등록 잠금 안에서 본다: 끊긴 연결의 정리(_client_disconnected)는 같은 잠금을 기다리므로,
+                # 여기서 살아 있다고 본 연결이 바로 끊겨도 그 정리가 아래 등록 뒤에 돌아 구독이 남지 않는다.
+                with server._client_lock:
+                    if client.conn not in server._client_sockets:
+                        continue   # 끊긴 연결의 요청
+            try:
+                server.handle_syscommand(command, data, client)   # 여전히 목록 밖이면 다시 적어 둔다
+            except Exception as error:
+                server.logerr("TCP access policy: could not redo {}: {}".format(command, error))
+
+    def _prune(self, policy):
+        server, sender = self.tcp_server, self.tcp_server.unity_tcp_sender
+
+        def keep(client, kind, name, message_class_name, **values):
+            data = json.dumps(dict(values, topic=name, message_name=message_class_name)).encode() + b'\0'
+            self._keep_refused(client, kind, name, '__' + kind, data)
+
+        def type_name(message_class):
+            return message_class.__module__.split('.')[0] + '/' + message_class.__name__
+
+        for kind, table in (('publish', server.publishers_table), ('ros_service', server.ros_services_table),
+                            ('unity_service', server.unity_services_table)):
+            for name in [name for name in list(table) if policy.refuses(kind, name)]:
+                node = table.pop(name, None)   # 표에서 먼저 뺀다 — 그 뒤 들어오는 프레임은 조용히 버려진다
+                if node is None:
+                    continue
+                # 이 등록들은 연결과 상관없이 남는 것이라 client 없이 적어 둔다 (목록에 다시 들어오면 되살린다)
+                if kind == 'publish':
+                    keep(None, kind, name, type_name(type(node.msg)), queue_size=node.queue_size, latch=node.latch)
+                else:
+                    keep(None, kind, name, type_name(node.service_class))
+                server.unregister_node(node)
+                server.logwarn("TCP {} '{}' removed: no longer in the access policy".format(kind, name[:120]))
+        with server.client_threads_lock:
+            clients = {client.conn: client for client in server.client_threads}
+        with self._subscriptions_lock:
+            for name in [name for name in list(server.subscribers_table) if policy.refuses('subscribe', name)]:
+                message_name = sender.topic_types.get(name)
+                for conn in sender.drop_topic(name):
+                    if conn in clients and message_name:
+                        keep(clients[conn], 'subscribe', name, message_name)
+                self._remove_unused_subscriber(name)
+                server.logwarn("TCP subscribe '{}' removed: no longer in the access policy".format(name[:120]))
 
     def subscribe(self, topic, message_name):
         with self._subscriptions_lock:
             return self._subscribe(topic, message_name)
 
     def _subscribe(self, topic, message_name):
+        if not self._allowed('subscribe', topic):
+            return
         if topic == "":
             self.tcp_server.send_unity_error(
                 "Can't subscribe to a blank topic name! SysCommand.subscribe({}, {})".format(
@@ -576,7 +804,7 @@ class SysCommands:
             )
             return
 
-        message_class = self.resolve_message_name(message_name)
+        message_class = self._resolve_message_name(message_name)
         if message_class is None:
             self.tcp_server.send_unity_error(
                 "SysCommand.subscribe - Unknown message class '{}'".format(message_name)
@@ -584,8 +812,9 @@ class SysCommands:
             return
 
         client = self.current_client
-        self.tcp_server.unity_tcp_sender.set_topic_type(topic, message_class)
-        self.tcp_server.unity_tcp_sender.subscribe(client.conn if client is not None else None, topic)
+        sender = self.tcp_server.unity_tcp_sender
+        sender.set_topic_type(topic, message_class)
+        sender.subscribe(client.conn if client is not None else None, topic)
         old_node = self.tcp_server.subscribers_table.get(topic)
         if old_node is not None and old_node.msg is message_class:
             # Unity repeats registration on reconnect/start. Rebuilding an
@@ -598,14 +827,38 @@ class SysCommands:
         if old_node is not None:
             self.tcp_server.unregister_node(old_node)
 
-        new_subscriber = RosSubscriber(topic, message_class, self.tcp_server)
+        new_subscriber = self._node('subscribe', topic, lambda: RosSubscriber(topic, message_class, self.tcp_server))
+        if new_subscriber is None:
+            # 노드가 없는 이름을 남기지 않는다 — 옛 노드는 이미 내렸으므로 표와 모든 연결의 구독 기록을 같이 비운다
+            # (아래 _publish 의 설명 참고)
+            self.tcp_server.subscribers_table.pop(topic, None)
+            sender.drop_topic(topic)
+            sender.forget_topic(topic)
+            return
         self.tcp_server.subscribers_table[topic] = new_subscriber
         if self.tcp_server.executor is not None:
             self.tcp_server.executor.add_node(new_subscriber)
 
         self.tcp_server.loginfo("RegisterSubscriber({}, {}) OK".format(topic, message_class))
 
+    # 발행 · 서비스 등록도 구독과 같은 잠금 안에서 한다 — 허용 목록 반영(_policy_changed)과 겹치지 않게.
     def publish(self, topic, message_name, queue_size=10, latch=False):
+        with self._subscriptions_lock:
+            return self._publish(topic, message_name, queue_size, latch)
+
+    def _publish(self, topic, message_name, queue_size=10, latch=False):
+        if isinstance(topic, str) and topic.lstrip('/').startswith('ros_tcp_endpoint/'):
+            # 엔드포인트 자신의 이름공간(status · connected · access_policy …)에는 모드와 상관없이 TCP 로
+            # 발행하지 못한다 — 붙은 쪽이 연결 신호나 정책 상태를 위조하지 못하게 (docs/access_policy.md 9절).
+            # 앞 슬래시 없는 이름도 ROS 가 같은 토픽으로 풀기 때문에 같이 막는다.
+            client = self.current_client
+            text = "TCP publish '{}' from {} refused: /ros_tcp_endpoint/ is the endpoint's own namespace".format(
+                topic[:120], getattr(client, 'incoming_ip', '?'))
+            self.tcp_server.logwarn(text)
+            self.tcp_server.unity_tcp_sender.send_unity_error(text, conn=getattr(client, 'conn', None))
+            return
+        if not self._allowed('publish', topic):
+            return
         if topic == "":
             self.tcp_server.send_unity_error(
                 "Can't publish to a blank topic name! SysCommand.publish({}, {})".format(
@@ -614,7 +867,7 @@ class SysCommands:
             )
             return
 
-        message_class = self.resolve_message_name(message_name)
+        message_class = self._resolve_message_name(message_name)
         if message_class is None:
             self.tcp_server.send_unity_error(
                 "SysCommand.publish - Unknown message class '{}'".format(message_name)
@@ -629,7 +882,14 @@ class SysCommands:
         if old_node is not None:
             self.tcp_server.unregister_node(old_node)
 
-        new_publisher = RosPublisher(topic, message_class, queue_size=queue_size, latch=latch)
+        new_publisher = self._node(
+            'publish', topic, lambda: RosPublisher(topic, message_class, queue_size=queue_size, latch=latch))
+        if new_publisher is None:
+            # 다시 등록하다 실패한 경우(예: 틀린 queue_size) 옛 노드는 이미 내렸다. 표에 그 없어진 노드를 남기면
+            # 그 토픽의 다음 프레임이 InvalidHandle 로 보낸 쪽 연결을 끊는다 — 표에서 빼 "등록 안 됨"으로 둔다.
+            # 새 노드를 먼저 만들 수는 없다: 같은 이름에 타입이 다른 노드를 함께 두지 못하는 RMW 가 있다 (FastDDS).
+            self.tcp_server.publishers_table.pop(topic, None)
+            return
 
         self.tcp_server.publishers_table[topic] = new_publisher
         if self.tcp_server.executor is not None:
@@ -638,6 +898,12 @@ class SysCommands:
         self.tcp_server.loginfo("RegisterPublisher({}, {}) OK".format(topic, message_class))
 
     def ros_service(self, topic, message_name):
+        with self._subscriptions_lock:
+            return self._ros_service(topic, message_name)
+
+    def _ros_service(self, topic, message_name):
+        if not self._allowed('ros_service', topic):
+            return
         if topic == "":
             self.tcp_server.send_unity_error(
                 "RegisterRosService({}, {}) - Can't register a blank topic name!".format(
@@ -645,7 +911,7 @@ class SysCommands:
                 )
             )
             return
-        message_class = self.resolve_message_name(message_name, "srv")
+        message_class = self._resolve_message_name(message_name, "srv")
         if message_class is None:
             self.tcp_server.send_unity_error(
                 "RegisterRosService({}, {}) - Unknown service class '{}'".format(
@@ -658,7 +924,10 @@ class SysCommands:
         if old_node is not None:
             self.tcp_server.unregister_node(old_node)
 
-        new_service = RosService(topic, message_class)
+        new_service = self._node('ros_service', topic, lambda: RosService(topic, message_class))
+        if new_service is None:
+            self.tcp_server.ros_services_table.pop(topic, None)   # 없어진 노드를 표에 남기지 않는다 (_publish 참고)
+            return
 
         self.tcp_server.ros_services_table[topic] = new_service
         if self.tcp_server.executor is not None:
@@ -667,6 +936,12 @@ class SysCommands:
         self.tcp_server.loginfo("RegisterRosService({}, {}) OK".format(topic, message_class))
 
     def unity_service(self, topic, message_name):
+        with self._subscriptions_lock:
+            return self._unity_service(topic, message_name)
+
+    def _unity_service(self, topic, message_name):
+        if not self._allowed('unity_service', topic):
+            return
         if topic == "":
             self.tcp_server.send_unity_error(
                 "RegisterUnityService({}, {}) - Can't register a blank topic name!".format(
@@ -675,7 +950,7 @@ class SysCommands:
             )
             return
 
-        message_class = self.resolve_message_name(message_name, "srv")
+        message_class = self._resolve_message_name(message_name, "srv")
         if message_class is None:
             self.tcp_server.send_unity_error(
                 "RegisterUnityService({}, {}) - Unknown service class '{}'".format(
@@ -688,7 +963,10 @@ class SysCommands:
         if old_node is not None:
             self.tcp_server.unregister_node(old_node)
 
-        new_service = UnityService(str(topic), message_class, self.tcp_server)
+        new_service = self._node('unity_service', topic, lambda: UnityService(str(topic), message_class, self.tcp_server))
+        if new_service is None:
+            self.tcp_server.unity_services_table.pop(topic, None)   # 없어진 노드를 표에 남기지 않는다 (_publish 참고)
+            return
 
         self.tcp_server.unity_services_table[topic] = new_service
         if self.tcp_server.executor is not None:
@@ -708,9 +986,13 @@ class SysCommands:
 
     def topic_list(self):
         client = self.current_client
-        self.tcp_server.unity_tcp_sender.send_topic_list(conn=client.conn if client is not None else None)
+        self.tcp_server.unity_tcp_sender.send_topic_list(
+            conn=client.conn if client is not None else None,
+            visible=self.tcp_server.access_policy.visible)
 
-    def resolve_message_name(self, name, extension="msg"):
+    # 밑줄로 시작해야 TCP syscommand 로 불리지 않는다 (handle_syscommand 가 밑줄 이름을 거른다).
+    # 공개 이름이면 TCP 로 붙은 쪽이 아무 파이썬 모듈이나 import 시킬 수 있다.
+    def _resolve_message_name(self, name, extension="msg"):
         try:
             names = name.split("/")
             module_name = names[0]
@@ -731,6 +1013,7 @@ class SysCommands:
     def remove_subscriber(self, topic):
         with self._subscriptions_lock:
             client = self.current_client
+            self._forget_refused(client, 'subscribe', topic)   # 거절해 둔 구독 요청도 거둔다 (나중에 되살리지 않게)
             self.tcp_server.unity_tcp_sender.unsubscribe(client.conn if client is not None else None, topic)
             self._remove_unused_subscriber(topic)
 

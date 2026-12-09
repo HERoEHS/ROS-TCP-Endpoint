@@ -148,6 +148,15 @@ class UnityTcpSender:
             else:
                 self.subscriptions.get(conn, set()).discard(topic)
 
+    def drop_topic(self, topic):
+        """모든 연결의 구독에서 이 토픽을 뺀다 (허용 목록에서 빠졌을 때). 구독하던 연결들을 돌려준다."""
+        with self.queues_lock:
+            self.global_subscriptions.discard(topic)
+            dropped = [conn for conn, topics in self.subscriptions.items() if topic in topics]
+            for conn in dropped:
+                self.subscriptions[conn].discard(topic)
+            return dropped
+
     def unregister_client(self, conn):
         with self.queues_lock:
             return self.subscriptions.pop(conn, set())
@@ -213,11 +222,11 @@ class UnityTcpSender:
         serialized_bytes = ClientThread.serialize_command("__warn", command)
         self._broadcast_to_all_clients(serialized_bytes)
 
-    def send_unity_error(self, text):
+    def send_unity_error(self, text, conn=None):
         command = SysCommand_Log()
         command.text = text
         serialized_bytes = ClientThread.serialize_command("__error", command)
-        self._broadcast_to_all_clients(serialized_bytes)
+        self._broadcast_to_all_clients(serialized_bytes, conn=conn)
 
     def send_ros_service_response(self, srv_id, destination, response, conn=None):
         command = SysCommand_Service()
@@ -307,20 +316,20 @@ class UnityTcpSender:
         thread_pauser.resume_with_result(data)
 
     def get_registered_topic(self, topic):
-        if topic in self.tcp_server.publishers_table:
-            return self.tcp_server.publishers_table[topic]
-        elif topic in self.tcp_server.subscribers_table:
-            return self.tcp_server.subscribers_table[topic]
-        elif topic in self.tcp_server.ros_services_table:
-            return self.tcp_server.ros_services_table[topic]
-        elif topic in self.tcp_server.unity_services_table:
-            return self.tcp_server.unity_services_table[topic]
-        else:
-            return None
+        # .get 한 번씩 — 「있는지 본 뒤 꺼내기」는 허용 목록이 등록을 걷는 순간과 겹치면 KeyError 가 난다
+        server = self.tcp_server
+        for table in (server.publishers_table, server.subscribers_table,
+                      server.ros_services_table, server.unity_services_table):
+            node = table.get(topic)
+            if node is not None:
+                return node
+        return None
 
-    def send_topic_list(self, conn=None):
+    def send_topic_list(self, conn=None, visible=None):
         topic_list = SysCommand_TopicsResponse()
         topics_and_types = self.tcp_server.get_topic_names_and_types()
+        if visible is not None:  # 허용 목록: 접속한 쪽이 쓸 수 있는 토픽만 알려 준다
+            topics_and_types = [item for item in topics_and_types if visible(item[0])]
         topic_list.topics = [item[0] for item in topics_and_types]
         for i in topics_and_types:
             node = self.get_registered_topic(i[0])
