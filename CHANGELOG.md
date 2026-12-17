@@ -19,6 +19,10 @@ Added Sonarqube scanner
 
 ### Changed
 
+- M2 waist stick input is one `geometry_msgs/Vector3` topic `/aeirobot/teleop/waist_xz_jog`
+  (x = left stick left/right, right + = chest forward; z = left stick up/down, up + = raise) in both the
+  latest-value input list and the app publish allowlist. The old `/aeirobot/teleop/waist_jog` (Float32, height only)
+  is removed — the HMD app must send the new topic.
 - Coalesce allowlisted continuous teleop state within available TCP batches and
   expire locally queued state after 100 ms; keep command/service ordering.
 - Wake outgoing senders on updates and retain only recent left/right VR images.
