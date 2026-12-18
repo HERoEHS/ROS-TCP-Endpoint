@@ -44,6 +44,12 @@ publish:
   - /aeirobot/alice/vr/motion/onoff
   - /aeirobot/alice/vr/left_hand
   - /aeirobot/alice/vr/right_hand
+  # PICO 앱 (PICO 4 Ultra, 씬 PICO_Lite_0_0_6) — 원시 트래킹. aeirobot_pico_bridge 가 받아 /aeirobot/teleop/* 로 바꾼다.
+  #   PICO 앱이 같이 쓰는 /aeirobot/teleop/onoff · /aeirobot/alice/vr/data_record 와 구독 토픽은 위 VR 앱 줄에 있다.
+  - /aeirobot/pico/tracking
+  - /aeirobot/pico/buttons
+  - /aeirobot/pico/body
+  - /aeirobot/pico/body_status
   # 조이스틱 앱 (aeirobot_robot_manager), 프로필 alice_m1 · alice4 · alice5 · aimy3
   - /aeirobot/alice_mobile/cmd_vel
   - /aeirobot/alice_mobile/command

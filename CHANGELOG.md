@@ -16,6 +16,9 @@ Added Sonarqube scanner
 
 - Rate-limited teleop transport timing and tests for burst input, service ordering,
   output backpressure and optional M2 watchdog integration.
+- PICO app topics in the app publish allowlist: `/aeirobot/pico/tracking`, `/aeirobot/pico/buttons`,
+  `/aeirobot/pico/body`, `/aeirobot/pico/body_status` (read by `aeirobot_pico_bridge`). Devices that already
+  have `config/security/tcp_access_policy.yaml` keep their copy — add the four names in the ASH Security tab.
 
 ### Changed
 

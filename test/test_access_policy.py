@@ -29,6 +29,9 @@ def test_shipped_file_loads_and_lists_both_apps():
     assert shipped.mode == 'log'   # 배포 기본값 — 'enforce' 로 나가면 목록에 빠진 이름을 쓰는 앱 기능이 멈춘다
     assert '/aeirobot/vr/cmd_vel' in shipped.names['publish']            # VR 앱
     assert '/aeirobot/alice_mobile/cmd_vel' in shipped.names['publish']  # 조이스틱 앱
+    for name in ('/aeirobot/pico/tracking', '/aeirobot/pico/buttons',    # PICO 앱 -> aeirobot_pico_bridge
+                 '/aeirobot/pico/body', '/aeirobot/pico/body_status'):
+        assert name in shipped.names['publish']
     assert '/joint_states' in shipped.names['subscribe']
     assert not shipped.names['ros_service'] and not shipped.names['unity_service']
 
