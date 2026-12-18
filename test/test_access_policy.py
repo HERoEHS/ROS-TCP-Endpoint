@@ -30,8 +30,10 @@ def test_shipped_file_loads_and_lists_both_apps():
     assert '/aeirobot/vr/cmd_vel' in shipped.names['publish']            # VR 앱
     assert '/aeirobot/alice_mobile/cmd_vel' in shipped.names['publish']  # 조이스틱 앱
     for name in ('/aeirobot/pico/tracking', '/aeirobot/pico/buttons',    # PICO 앱 -> aeirobot_pico_bridge
-                 '/aeirobot/pico/body', '/aeirobot/pico/body_status'):
+                 '/aeirobot/pico/body', '/aeirobot/pico/body_status',
+                 '/aeirobot/pico/calibrate'):
         assert name in shipped.names['publish']
+    assert '/aeirobot/pico/calibration_status' in shipped.names['subscribe']  # 보정 결과 -> 앱
     assert '/joint_states' in shipped.names['subscribe']
     assert not shipped.names['ros_service'] and not shipped.names['unity_service']
 

@@ -19,6 +19,8 @@ Added Sonarqube scanner
 - PICO app topics in the app publish allowlist: `/aeirobot/pico/tracking`, `/aeirobot/pico/buttons`,
   `/aeirobot/pico/body`, `/aeirobot/pico/body_status` (read by `aeirobot_pico_bridge`). Devices that already
   have `config/security/tcp_access_policy.yaml` keep their copy — add the four names in the ASH Security tab.
+- PICO screen calibration topics (`aeirobot_pico_bridge` 0.3.0): `/aeirobot/pico/calibrate` in the publish allowlist,
+  `/aeirobot/pico/calibration_status` in the subscribe allowlist. Devices with their own copy need both added in the ASH Security tab.
 
 ### Changed
 

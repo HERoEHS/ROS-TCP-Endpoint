@@ -50,6 +50,8 @@ publish:
   - /aeirobot/pico/buttons
   - /aeirobot/pico/body
   - /aeirobot/pico/body_status
+  # 통합 HMD 앱(PICO 빌드) 화면 「자세 보정」 버튼 — aeirobot_pico_bridge · pico_soma77 이 받아 보정한다 (Empty)
+  - /aeirobot/pico/calibrate
   # 조이스틱 앱 (aeirobot_robot_manager), 프로필 alice_m1 · alice4 · alice5 · aimy3
   - /aeirobot/alice_mobile/cmd_vel
   - /aeirobot/alice_mobile/command
@@ -96,6 +98,8 @@ subscribe:
   - /aeirobot/alice/vr/get_min_robot_height
   - /aeirobot/alice/vr/get_max_robot_height
   - /aeirobot_hand/get_angle_act_result
+  # 통합 HMD 앱(PICO 빌드) — 자세 보정 결과 "upper|lower" "|" "ok|fail|rejected" "|" 설명 (aeirobot_pico_bridge · pico_soma77 이 발행)
+  - /aeirobot/pico/calibration_status
 
 # 앱이 부르는 ROS 서비스 / 앱이 제공하는 서비스. 두 앱 모두 쓰지 않는다.
 ros_service: []
